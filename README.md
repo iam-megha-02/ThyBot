@@ -6,6 +6,8 @@
 
 ThyBot answers questions about thyroid health using real medical documents, it doesn't just make things up. If you ask something outside that scope, something that sounds like a medical emergency, or something like "what dose should I take," it won't try to answer. It'll point you somewhere safer instead.
 
+https://github.com/user-attachments/assets/861df5d0-3795-4a70-a17e-c6f6be992404
+
 Live Demo: https://thybot-2026.streamlit.app/
 
 ## How it works
