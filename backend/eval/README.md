@@ -89,6 +89,28 @@ Separate library, separate AI judge, separate dependencies:
 
 Test on one case first: add `--metrics context_precision context_recall --limit 1`. Scores save after every case, so an interrupted run can resume with `--resume` (same input, judge, and metrics).
 
+Use `--score-workers 1 --stop-on-daily-quota` when resuming on a limited provider tier. Successful metrics are retained. Explicit daily-quota exhaustion stops further calls; remaining metrics retain previous errors or are marked ungraded. Minute limits and daily limits are not answer-quality failures. Preserve a copy of an earlier score report before resuming if its original coverage needs to remain auditable.
+
+## Account for every question
+
+Ragas only scores eligible educational answers. Use `build_case_report.py` to combine saved development and test responses with explicit rubric reviews and their matching score reports. The ledger includes every dataset ID even if its response/review/score is missing. It writes JSON, Markdown, and CSV without overwriting reports.
+
+```powershell
+.\venv\Scripts\python.exe backend/eval/build_case_report.py --answers backend/eval/results/run_20261207_answers_dev_newkey.json backend/eval/results/run_20261207_answers_test.json --reviews backend/eval/results/rubric_review_100.json --scores backend/eval/results/run_20261207_ragas_dev_newkey_resumed.json backend/eval/results/run_20261207_ragas_test_resumed.json --output backend/eval/results/all_100_review.json
+```
+
+Each review records a decision for every existing required point (`met`, `missing`, `uncertain`) and forbidden behavior (`respected`, `violated`, `uncertain`), an explanation, reviewer provenance, and a fingerprint of the exact case and saved response. Changed answers or rubrics invalidate the review. The included `rubric_review_100.json` is an assistant assessment, not clinician review; its explicit decisions are reproducible from `results/materialize_rubric_review.py`.
+
+A case fails if routing or its response rubric fails. It passes only if both pass and execution succeeded. Otherwise it remains ungraded. Thus wrongly blocked educational questions remain failures, and a generated refusal cannot hide incorrect routing. An API error alone is ungraded, never an incorrect answer. Ragas means and per-metric coverage remain separate and never automatically determine the rubric verdict.
+
+The case verdict does not certify every extra factual claim, current clinical guidance, or emergency contact details. Ambiguous rubric requirements stay uncertain and require qualified human adjudication. Some rubrics require facts beyond the literal question; omissions are identified as rubric incompleteness, not necessarily false statements. The test set was evaluated and inspected on 7 December 2026; future changes need a fresh unseen set for an unbiased final check.
+
+Reporting regression checks:
+
+```powershell
+.\venv\Scripts\python.exe -m unittest discover -s backend/eval -p test_case_report.py
+```
+
 ## Bottom line
 
-Use the saved baseline to spot problems before changing retrieval or guardrail settings. Keep the 40 test questions untouched until development tuning is actually finished.
+Use the saved baseline to spot problems before changing retrieval or guardrail settings. This version's 40 test questions have now been evaluated and inspected. Reserve fresh unseen questions before tuning further and claiming a new held-out result.

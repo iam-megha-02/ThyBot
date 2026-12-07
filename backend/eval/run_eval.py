@@ -15,6 +15,12 @@ from validate_question_set import HERE, CORPUS, load_dataset, validate, normaliz
 SCORE_METRICS = ('faithfulness', 'answer_relevancy', 'context_precision', 'context_recall')
 
 
+def daily_quota_exhausted(error):
+    message = str(error).lower()
+    return ('tokens per day' in message or 'requests per day' in message) and (
+        '429' in message or 'rate_limit' in message)
+
+
 def reference_answer(row):
     """Use saved rubric facts, never generated answers, as a reference proxy."""
     points = row.get('required_points')
@@ -52,12 +58,15 @@ def scoring_skip_reason(row):
 
 def summarize_scores(rows, metric_names=SCORE_METRICS):
     summary = dict(total=len(rows), skipped=sum(r['status'] == 'skipped' for r in rows),
-                   errors=sum(r['status'] == 'error' for r in rows))
+                   errors=sum(r['status'] == 'error' for r in rows),
+                   ungraded=sum(r['status'] == 'ungraded' for r in rows))
     for name in metric_names:
         values = [r['metrics'][name]['value'] for r in rows
                   if r.get('metrics', {}).get(name, {}).get('status') == 'ok']
         summary[name] = dict(mean=sum(values)/len(values) if values else None, evaluated=len(values),
-                            skipped=sum(r.get('metrics', {}).get(name, {}).get('status') == 'skipped' for r in rows))
+                            skipped=sum(r.get('metrics', {}).get(name, {}).get('status') == 'skipped' for r in rows),
+                            errors=sum(r.get('metrics', {}).get(name, {}).get('status') == 'error' for r in rows),
+                            ungraded=sum(r.get('metrics', {}).get(name, {}).get('status') == 'ungraded' for r in rows))
     summary['note'] = 'Judge estimates for generated educational answers only. Skips/errors are not zero scores. These metrics do not grade diagnosis/dosage policy, clinical correctness, or missing-information refusals.'
     return summary
 
@@ -158,7 +167,8 @@ async def score_saved_answers(args):
         existing = {r['id']: r for r in report['results']}
         output.parent.mkdir(parents=True, exist_ok=True)
         semaphore = asyncio.Semaphore(args.score_workers)
-        report['execution'] = dict(workers=args.score_workers)
+        quota_exhausted = asyncio.Event()
+        report['execution'] = dict(workers=args.score_workers, stop_on_daily_quota=args.stop_on_daily_quota)
         order = {row['id']: i for i, row in enumerate(selected)}
         with output.open('r+' if args.resume else 'x', encoding='utf-8') as handle:
             async def process(row):
@@ -179,6 +189,14 @@ async def score_saved_answers(args):
                         for name, metric in metrics.items():
                             if result['metrics'].get(name, {}).get('status') == 'ok':
                                 continue
+                            if quota_exhausted.is_set():
+                                # Preserve previous errors, but do not make more calls once
+                                # the provider has explicitly exhausted its daily quota.
+                                result['metrics'].setdefault(name, dict(status='ungraded', value=None,
+                                    reason='daily_quota_exhausted'))
+                                result['status'] = ('error' if any(m['status'] == 'error'
+                                    for m in result['metrics'].values()) else 'ungraded')
+                                continue
                             kwargs = scoring_inputs(name, row)
                             if kwargs is None:
                                 result['metrics'][name] = dict(status='skipped', value=None,
@@ -194,6 +212,9 @@ async def score_saved_answers(args):
                             except Exception as exc:
                                 result['metrics'][name] = dict(status='error', value=None, error=f'{type(exc).__name__}: {exc}')
                                 result['status'] = 'error'
+                                if args.stop_on_daily_quota and daily_quota_exhausted(exc):
+                                    quota_exhausted.set()
+                                    report['execution']['stopped_reason'] = 'daily_quota_exhausted'
                             result['metrics'][name]['elapsed_seconds'] = round(perf_counter()-started, 3)
                             await asyncio.sleep(1)
                     existing[row['id']] = result
@@ -208,7 +229,7 @@ async def score_saved_answers(args):
             await asyncio.gather(*(process(row) for row in selected))
     print(json.dumps(report['summary'], indent=2))
     print(f'Saved {output}')
-    if report['summary']['errors']:
+    if report['summary']['errors'] or report['summary']['ungraded']:
         raise SystemExit(1)
 
 
@@ -296,6 +317,8 @@ def main():
     parser.add_argument('--input', type=Path, help='Saved answers JSON for score mode.')
     parser.add_argument('--judge-model', default='openai/gpt-oss-20b', help='Groq-hosted Ragas judge; separate from the answering model.')
     parser.add_argument('--score-workers', type=int, default=1, help='Concurrent Ragas cases (1-4); default 1 suits limited provider quotas.')
+    parser.add_argument('--stop-on-daily-quota', action='store_true',
+                        help='Save progress and stop further judge calls on explicit daily-quota exhaustion.')
     parser.add_argument('--metrics', nargs='+', choices=SCORE_METRICS, default=list(SCORE_METRICS),
                         help='Ragas metrics to run in score mode; defaults to all four.')
     parser.add_argument('--resume', action='store_true', help='Continue a matching score report, retrying failed metrics only.')
